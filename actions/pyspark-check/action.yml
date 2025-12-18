@@ -1,0 +1,143 @@
+name: 'PySpark Code Analysis'
+description: 'Analyze PySpark code for complexity, anti-patterns, and performance issues'
+author: 'ci-rules'
+
+inputs:
+  files:
+    description: 'Glob pattern for PySpark files to analyze'
+    required: false
+    default: '**/*.py'
+  working-directory:
+    description: 'Working directory for analysis'
+    required: false
+    default: '.'
+  fail-on-error:
+    description: 'Fail the action if errors are found'
+    required: false
+    default: 'false'
+  use-amp-sdk:
+    description: 'Use Amp SDK for AI-powered suggestions'
+    required: false
+    default: 'false'
+  post-comment:
+    description: 'Post results as PR comment'
+    required: false
+    default: 'true'
+  github-token:
+    description: 'GitHub token for posting comments'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  error-count:
+    description: 'Number of errors found'
+    value: ${{ steps.analyze.outputs.error-count }}
+  warning-count:
+    description: 'Number of warnings found'
+    value: ${{ steps.analyze.outputs.warning-count }}
+  results-json:
+    description: 'Analysis results as JSON'
+    value: ${{ steps.analyze.outputs.results-json }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Install dependencies
+      shell: bash
+      working-directory: ${{ github.action_path }}/../..
+      run: npm ci
+
+    - name: Build analyzer
+      shell: bash
+      working-directory: ${{ github.action_path }}/../..
+      run: npm run build
+
+    - name: Find PySpark files
+      id: find-files
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        files=$(find . -name "*.py" -type f | grep -v __pycache__ | grep -v .venv | head -100)
+        echo "files<<EOF" >> $GITHUB_OUTPUT
+        echo "$files" >> $GITHUB_OUTPUT
+        echo "EOF" >> $GITHUB_OUTPUT
+
+    - name: Run PySpark Analysis
+      id: analyze
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        USE_AMP_SDK: ${{ inputs.use-amp-sdk }}
+        AMP_API_KEY: ${{ env.AMP_API_KEY }}
+      run: |
+        results_file=$(mktemp)
+        error_count=0
+        warning_count=0
+        
+        echo '{"results": [' > "$results_file"
+        first=true
+        
+        while IFS= read -r file; do
+          if [ -n "$file" ] && [ -f "$file" ]; then
+            if [ "$first" = true ]; then
+              first=false
+            else
+              echo ',' >> "$results_file"
+            fi
+            
+            result=$(node "${{ github.action_path }}/../../dist/cli.js" pyspark "$file" --json 2>/dev/null || echo '{"error": "analysis failed"}')
+            echo "$result" >> "$results_file"
+            
+            errors=$(echo "$result" | jq -r '.summary.errors // 0' 2>/dev/null || echo 0)
+            warnings=$(echo "$result" | jq -r '.summary.warnings // 0' 2>/dev/null || echo 0)
+            error_count=$((error_count + errors))
+            warning_count=$((warning_count + warnings))
+          fi
+        done <<< "${{ steps.find-files.outputs.files }}"
+        
+        echo ']}' >> "$results_file"
+        
+        echo "error-count=$error_count" >> $GITHUB_OUTPUT
+        echo "warning-count=$warning_count" >> $GITHUB_OUTPUT
+        echo "results-json=$(cat $results_file | jq -c .)" >> $GITHUB_OUTPUT
+
+    - name: Post PR Comment
+      if: ${{ inputs.post-comment == 'true' && github.event_name == 'pull_request' }}
+      uses: actions/github-script@v7
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const results = ${{ steps.analyze.outputs.results-json }};
+          const errorCount = ${{ steps.analyze.outputs.error-count }};
+          const warningCount = ${{ steps.analyze.outputs.warning-count }};
+          
+          let body = '## 🐍 PySpark Analysis Results\n\n';
+          
+          if (errorCount === 0 && warningCount === 0) {
+            body += '✅ No issues found!\n';
+          } else {
+            body += `| Severity | Count |\n|----------|-------|\n`;
+            if (errorCount > 0) body += `| 🔴 Errors | ${errorCount} |\n`;
+            if (warningCount > 0) body += `| 🟡 Warnings | ${warningCount} |\n`;
+          }
+          
+          await github.rest.issues.createComment({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.issue.number,
+            body
+          });
+
+    - name: Check for failures
+      if: ${{ inputs.fail-on-error == 'true' }}
+      shell: bash
+      run: |
+        if [ "${{ steps.analyze.outputs.error-count }}" -gt 0 ]; then
+          echo "::error::PySpark analysis found ${{ steps.analyze.outputs.error-count }} error(s)"
+          exit 1
+        fi

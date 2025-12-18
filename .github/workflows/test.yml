@@ -1,0 +1,71 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Run integration tests
+        if: ${{ env.AMP_API_KEY != '' }}
+        env:
+          AMP_API_KEY: ${{ secrets.AMP_API_KEY }}
+        run: npm run test:integration
+
+      - name: Build
+        run: npm run build
+
+      - name: Test CLI - PySpark
+        run: |
+          node dist/cli.js pyspark fixtures/sample-pyspark.py --json > pyspark-results.json
+          cat pyspark-results.json
+          
+      - name: Test CLI - SQL
+        run: |
+          node dist/cli.js sql fixtures/sample-sql.sql --json > sql-results.json
+          cat sql-results.json
+
+  test-actions:
+    runs-on: ubuntu-latest
+    needs: test
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test PySpark Action
+        uses: ./actions/pyspark-check
+        with:
+          working-directory: './fixtures'
+          fail-on-error: 'false'
+          post-comment: 'false'
+
+      - name: Test SQL Action
+        uses: ./actions/sql-check
+        with:
+          working-directory: './fixtures'
+          fail-on-error: 'false'
+          post-comment: 'false'
